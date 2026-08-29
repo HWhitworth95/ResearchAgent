@@ -1,0 +1,903 @@
+import os
+import re
+import operator
+from typing import TypedDict, Annotated
+
+import httpx
+import feedparser
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+from langchain_openai import ChatOpenAI
+
+from langgraph.graph import (
+    StateGraph,
+    START,
+    END,
+)
+
+
+load_dotenv()
+
+MODEL_NAME = os.getenv(
+    "MODEL_NAME",
+    "gpt-5-mini"
+)
+
+llm = ChatOpenAI(
+    model=MODEL_NAME,
+    temperature=0
+)
+
+
+class ResearchPlan(BaseModel):
+    search_query: str = Field(
+        description=(
+            "A concise academic literature search query."
+        )
+    )
+
+    subquestions: list[str] = Field(
+        description=(
+            "Important questions that need answering "
+            "to address the user's main research question."
+        )
+    )
+
+    keywords: list[str] = Field(
+        description="Important academic search keywords."
+    )
+
+
+planner_llm = llm.with_structured_output(ResearchPlan)
+
+class ResearchState(TypedDict, total=False):
+
+    # User input
+    question: str
+
+    # Research planning
+    plan: dict
+
+    papers: Annotated[list[dict], operator.add]
+    errors: Annotated[list[str], operator.add]
+    evidence: list[dict]
+    critique: str
+    report: str
+
+
+def normalise_title(title: str) -> str:
+    """
+    Normalise a title so that duplicates from different
+    academic databases can be detected.
+    """
+
+    if not title:
+        return ""
+
+    title = title.lower()
+
+    title = re.sub(
+        r"[^a-z0-9\s]",
+        "",
+        title
+    )
+
+    title = re.sub(
+        r"\s+",
+        " ",
+        title
+    )
+
+    return title.strip()
+
+
+def reconstruct_openalex_abstract(
+    inverted_index
+):
+    """
+    OpenAlex often stores abstracts as an inverted index:
+
+        {
+            "machine": [0],
+            "learning": [1]
+        }
+
+    Convert that back into normal text.
+    """
+
+    if not inverted_index:
+        return ""
+
+    words = []
+
+    for word, positions in inverted_index.items():
+
+        for position in positions:
+            words.append(
+                (position, word)
+            )
+
+    words.sort(
+        key=lambda x: x[0]
+    )
+
+    return " ".join(
+        word
+        for _, word in words
+    )
+
+def research_planner(
+    state: ResearchState
+):
+    """
+    Turn the user's general research question into a search plan.
+    """
+
+    prompt = f"""
+You are planning an academic literature review.
+
+Research question:
+
+{state["question"]}
+
+Create a concise search strategy.
+
+The search query should be suitable for academic databases
+such as arXiv, Semantic Scholar and OpenAlex.
+
+Generate approximately 3-5 subquestions covering:
+
+- technical evidence
+- empirical evidence
+- competing explanations
+- limitations
+- important unresolved questions
+
+Do not answer the research question yet.
+"""
+
+    plan = planner_llm.invoke(prompt)
+
+    return {
+        "plan": plan.model_dump()
+    }
+
+
+def search_arxiv(
+    state: ResearchState
+):
+    """
+    Retrieve papers from arXiv.
+    """
+
+    query = state["plan"]["search_query"]
+
+    endpoint = (
+        "https://export.arxiv.org/api/query"
+    )
+
+    params = {
+        "search_query": f'all:"{query}"',
+        "start": 0,
+        "max_results": 8,
+        "sortBy": "relevance",
+        "sortOrder": "descending"
+    }
+
+    try:
+
+        response = httpx.get(
+            endpoint,
+            params=params,
+            timeout=30,
+            headers={
+                "User-Agent":
+                    "LangGraphAcademicResearchAssistant/0.1"
+            }
+        )
+
+        response.raise_for_status()
+
+        feed = feedparser.loads(
+            response.text
+        )
+
+        papers = []
+
+        for entry in feed.entries:
+
+            authors = [
+                author.name
+                for author in entry.get(
+                    "authors",
+                    []
+                )
+            ]
+
+            paper = {
+                "source": "arXiv",
+
+                "title": entry.get(
+                    "title",
+                    ""
+                ).replace("\n", " "),
+
+                "abstract": entry.get(
+                    "summary",
+                    ""
+                ).replace("\n", " "),
+
+                "authors": authors,
+
+                "year": (
+                    entry.get(
+                        "published",
+                        ""
+                    )[:4]
+                ),
+
+                "url": entry.get(
+                    "link",
+                    ""
+                ),
+
+                "doi": entry.get(
+                    "arxiv_doi",
+                    None
+                ),
+
+                "citation_count": None,
+            }
+
+            papers.append(paper)
+
+        return {
+            "papers": papers
+        }
+
+    except Exception as e:
+
+        return {
+            "papers": [],
+            "errors": [
+                f"arXiv error: {e}"
+            ]
+        }
+
+
+def search_semantic_scholar(
+    state: ResearchState
+):
+    """
+    Retrieve papers from Semantic Scholar.
+    """
+
+    query = state["plan"]["search_query"]
+
+    endpoint = (
+        "https://api.semanticscholar.org/"
+        "graph/v1/paper/search"
+    )
+
+    params = {
+        "query": query,
+        "limit": 8,
+        "fields": (
+            "paperId,"
+            "title,"
+            "abstract,"
+            "year,"
+            "authors,"
+            "url,"
+            "citationCount,"
+            "externalIds"
+        )
+    }
+
+    headers = {}
+
+    if SEMANTIC_SCHOLAR_API_KEY:
+        headers["x-api-key"] = (
+            SEMANTIC_SCHOLAR_API_KEY
+        )
+
+    try:
+
+        response = httpx.get(
+            endpoint,
+            params=params,
+            headers=headers,
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        papers = []
+
+        for item in data.get(
+            "data",
+            []
+        ):
+
+            external_ids = (
+                item.get("externalIds")
+                or {}
+            )
+
+            paper = {
+                "source":
+                    "Semantic Scholar",
+
+                "title":
+                    item.get("title", ""),
+
+                "abstract":
+                    item.get("abstract") or "",
+
+                "authors": [
+                    author.get("name", "")
+                    for author
+                    in item.get(
+                        "authors",
+                        []
+                    )
+                ],
+
+                "year":
+                    item.get("year"),
+
+                "url":
+                    item.get("url", ""),
+
+                "doi":
+                    external_ids.get("DOI"),
+
+                "citation_count":
+                    item.get(
+                        "citationCount"
+                    ),
+            }
+
+            papers.append(paper)
+
+        return {
+            "papers": papers
+        }
+
+    except Exception as e:
+
+        return {
+            "papers": [],
+            "errors": [
+                (
+                    "Semantic Scholar "
+                    f"error: {e}"
+                )
+            ]
+        }
+
+
+
+
+def search_openalex(
+    state: ResearchState
+):
+    """
+    Retrieve papers from OpenAlex.
+    """
+
+    query = state["plan"]["search_query"]
+
+    endpoint = (
+        "https://api.openalex.org/works"
+    )
+
+    params = {
+        "search": query,
+        "per_page": 8,
+        "sort": "relevance_score:desc"
+    }
+
+    if OPENALEX_API_KEY:
+        params["api_key"] = (
+            OPENALEX_API_KEY
+        )
+
+    try:
+
+        response = httpx.get(
+            endpoint,
+            params=params,
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        papers = []
+
+        for item in data.get(
+            "results",
+            []
+        ):
+
+            authors = []
+
+            for authorship in item.get(
+                "authorships",
+                []
+            ):
+
+                author = authorship.get(
+                    "author",
+                    {}
+                )
+
+                if author.get(
+                    "display_name"
+                ):
+
+                    authors.append(
+                        author[
+                            "display_name"
+                        ]
+                    )
+
+            abstract = (
+                reconstruct_openalex_abstract(
+                    item.get(
+                        "abstract_inverted_index"
+                    )
+                )
+            )
+
+            doi = item.get("doi")
+
+            paper = {
+                "source":
+                    "OpenAlex",
+
+                "title":
+                    item.get(
+                        "title",
+                        ""
+                    ),
+
+                "abstract":
+                    abstract,
+
+                "authors":
+                    authors,
+
+                "year":
+                    item.get(
+                        "publication_year"
+                    ),
+
+                "url":
+                    doi or item.get(
+                        "id",
+                        ""
+                    ),
+
+                "doi":
+                    doi,
+
+                "citation_count":
+                    item.get(
+                        "cited_by_count"
+                    ),
+            }
+
+            papers.append(paper)
+
+        return {
+            "papers": papers
+        }
+
+    except Exception as e:
+
+        return {
+            "papers": [],
+            "errors": [
+                f"OpenAlex error: {e}"
+            ]
+        }
+
+
+
+
+def merge_evidence(
+    state: ResearchState
+):
+    """
+    Parallel source searches are completed.
+    Deduplicate papers appearing in several databases.
+    """
+
+    papers = state.get(
+        "papers",
+        []
+    )
+
+    unique = {}
+
+    for paper in papers:
+
+        # Prefer DOI for duplicate detection.
+        doi = paper.get("doi")
+
+        if doi:
+
+            key = (
+                "doi:",
+                doi.lower()
+            )
+
+        else:
+
+            key = (
+                "title:",
+                normalise_title(
+                    paper.get(
+                        "title",
+                        ""
+                    )
+                )
+            )
+
+        if key not in unique:
+
+            unique[key] = paper
+
+        else:
+            # Keep whichever copy contains
+            # the richer abstract.
+
+            existing = unique[key]
+
+            if len(
+                paper.get(
+                    "abstract",
+                    ""
+                )
+            ) > len(
+                existing.get(
+                    "abstract",
+                    ""
+                )
+            ):
+
+                unique[key] = paper
+
+    evidence = list(
+        unique.values()
+    )
+
+    # Give every paper an explicit citation ID.
+    for index, paper in enumerate(
+        evidence,
+        start=1
+    ):
+
+        paper["citation_id"] = (
+            f"P{index}"
+        )
+
+    return {
+        "evidence": evidence
+    }
+
+
+def format_evidence(
+    evidence: list[dict]
+) -> str:
+
+    chunks = []
+
+    for paper in evidence:
+
+        abstract = (
+            paper.get(
+                "abstract",
+                ""
+            )[:2500]
+        )
+
+        chunks.append(
+            f"""
+[{paper["citation_id"]}]
+
+Title:
+{paper.get("title")}
+
+Authors:
+{", ".join(paper.get("authors", [])[:8])}
+
+Year:
+{paper.get("year")}
+
+Source:
+{paper.get("source")}
+
+Citation count:
+{paper.get("citation_count")}
+
+Abstract:
+{abstract}
+
+URL:
+{paper.get("url")}
+"""
+        )
+
+    return "\n".join(chunks)
+
+
+
+def evidence_critic(
+    state: ResearchState
+):
+    """
+    Critically analyse the retrieved literature before
+    allowing the final writer to produce an answer.
+    """
+
+    evidence_text = format_evidence(
+        state["evidence"]
+    )
+
+    subquestions = "\n".join(
+        "- " + q
+        for q in
+        state["plan"]["subquestions"]
+    )
+
+    prompt = f"""
+You are a critical academic research analyst.
+Main research question:
+{state["question"]}
+
+RESEARCH SUBQUESTIONS
+
+{subquestions}
+
+RETRIEVED LITERATURE
+
+{evidence_text}
+
+Critically evaluate this evidence.
+
+Identify:
+
+1. strongest evidence
+2. weak or indirect evidence
+3. agreement between studies
+4. conflicting findings
+5. methodological limitations
+6. important missing evidence
+7. possible confounding factors
+8. whether causal claims are justified
+9. unanswered research questions
+
+Do not simply summarise each paper.
+
+Compare the papers with one another.
+
+Whenever referring to evidence,
+cite the paper using its ID, e.g. [P3].
+"""
+
+    response = llm.invoke(prompt)
+
+    return {
+        "critique": response.content
+    }
+
+
+def write_report(
+    state: ResearchState
+):
+    """
+    Produce the final research report using both the raw
+    evidence and the critic's analysis.
+    """
+
+    evidence_text = format_evidence(
+        state["evidence"]
+    )
+
+    prompt = f"""
+You are an academic research analyst.
+
+Answer the following research question:
+
+{state["question"]}
+
+
+EVIDENCE
+
+{evidence_text}
+
+
+INDEPENDENT EVIDENCE CRITIQUE
+
+{state["critique"]}
+
+
+Write a concise but rigorous academic research report.
+
+Use the following structure:
+
+# Executive Answer
+
+Directly answer the research question.
+
+# Key Findings
+
+Explain the major findings across the literature.
+
+# Evidence Analysis
+
+Compare evidence across papers rather than
+summarising one paper at a time.
+
+# Conflicting Evidence
+
+Explain disagreements or uncertainty.
+
+# Limitations
+
+Discuss methodological limitations and
+limitations of the literature search itself.
+
+# Research Gaps
+
+Identify areas requiring further study.
+
+# Conclusion
+
+Give the most defensible conclusion based
+on the available evidence.
+
+# Sources
+
+List the papers used.
+
+
+IMPORTANT RULES
+
+- Every significant empirical claim must have
+  a citation such as [P1] or [P4].
+- Never invent papers.
+- Never invent findings.
+- Never invent citation IDs.
+- Distinguish evidence from inference.
+- Explicitly state when the evidence is weak.
+- Do not claim this is a systematic review.
+- Prefer synthesis over paper-by-paper summaries.
+"""
+
+    response = llm.invoke(prompt)
+
+    return {
+        "report": response.content
+    }
+
+
+builder = StateGraph(
+    ResearchState
+)
+
+
+# ----- Nodes -----
+
+builder.add_node(
+    "research_planner",
+    research_planner
+)
+
+builder.add_node(
+    "arxiv_search",
+    search_arxiv
+)
+
+builder.add_node(
+    "semantic_scholar_search",
+    search_semantic_scholar
+)
+
+builder.add_node(
+    "openalex_search",
+    search_openalex
+)
+
+builder.add_node(
+    "merge_evidence",
+    merge_evidence
+)
+
+builder.add_node(
+    "evidence_critic",
+    evidence_critic
+)
+
+builder.add_node(
+    "write_report",
+    write_report
+)
+
+
+
+builder.add_edge(
+    START,
+    "research_planner"
+)
+
+builder.add_edge(
+    "research_planner",
+    "arxiv_search"
+)
+
+builder.add_edge(
+    "research_planner",
+    "semantic_scholar_search"
+)
+
+builder.add_edge(
+    "research_planner",
+    "openalex_search"
+)
+
+
+builder.add_edge(
+    [
+        "arxiv_search",
+        "semantic_scholar_search",
+        "openalex_search"
+    ],
+    "merge_evidence"
+)
+
+
+builder.add_edge(
+    "merge_evidence",
+    "evidence_critic"
+)
+
+builder.add_edge(
+    "evidence_critic",
+    "write_report"
+)
+
+builder.add_edge(
+    "write_report",
+    END
+)
+
+
+research_graph = builder.compile()
+
+
+question = """
+Should nuclear-powered data centres be considered
+a technically and economically viable approach for
+meeting future AI energy demand?
+"""
+
+result = research_graph.invoke(
+    {
+        "question": question,
+        "papers": [],
+        "errors": []
+    }
+)
+
+print(
+    result["report"]
+)
